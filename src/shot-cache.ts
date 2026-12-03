@@ -7,7 +7,7 @@ import { loadSettings } from "./settings.ts"
 declare const shotKeyBrand: unique symbol
 declare const budgetBytesBrand: unique symbol
 
-const ID_TEXT = /^[A-Za-z0-9_-]+$/
+const ID_TEXT = /^[A-Za-z0-9_-]{1,128}$/
 const BYTES_PER_MB = 1024 * 1024
 
 type ShotKey = string & { readonly [shotKeyBrand]: true }

@@ -1,7 +1,7 @@
 import { homedir } from "node:os"
 import { join } from "node:path"
 
-const ID_TEXT = /^[A-Za-z0-9_-]+$/
+const ID_TEXT = /^[A-Za-z0-9_-]{1,128}$/
 
 export const RECENT_LIMIT = 5
 export const GONE_NOTICE = "That artboard is gone."

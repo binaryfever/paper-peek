@@ -28,7 +28,11 @@ declare const folderIdBrand: unique symbol
 declare const pageIdBrand: unique symbol
 const paperSourceBrand = Symbol("paper-source")
 
-const ID_TEXT = /^[A-Za-z0-9_-]+$/
+// An id is at most ID_MAX characters. A file id from Paper is 26 and a node id
+// is five or six. An id names a cache file, so a longer one is refused before
+// it reaches a path. See decision 035.
+export const ID_MAX = 128
+const ID_TEXT = /^[A-Za-z0-9_-]{1,128}$/
 const PLUGIN_TOOLS = ["list_resources", "get_basic_info", "get_screenshot"] as const
 
 // Paper renders a shot at the artboard's own size. The drawer draws it small,
@@ -39,6 +43,35 @@ const SHOT_SCALE = 2
 // The width-measuring call is a different question: it wants the artboard's
 // own width, which is what Paper answers at 1.
 const MEASURE_SCALE = 1
+// A reply is one string before it is parsed. This is the most bytes that
+// string may hold, including a non-200. The read stops when the next byte
+// would pass it, and that reply fails before parseSse. See decision 033.
+export const REPLY_BYTE_CAP = 2 * 1024 * 1024
+
+// One deadline for the POST and the body that follows it. The drawer will not
+// start the next status check, artboard watch, or shot while this process is
+// still running, so a reply that never ends used to keep that slot. Eight
+// seconds is four times the default open-drawer refresh (2000 ms) and under
+// the closed drawer's fifteen (30000 ms). A 2× shot is a JPEG Paper caps at
+// 2000 pixels on the long edge; the largest one measured is 285485 bytes, and
+// a helper that only lists resources takes 0.18 seconds, so eight seconds
+// leaves the rest for the render. A user's refresh interval does not move
+// this number.
+export const PAPER_REQUEST_DEADLINE_MS = 8000
+
+// The body cap bounds the socket. These bound the shot after the reply is
+// parsed, before the image is decoded or stored and before the note is
+// written or printed. The largest 2× JPEG measured is 285485 bytes, which is
+// 380648 base64 characters. The resize note Paper attaches is 58 characters.
+// See decision 034.
+export const IMAGE_DATA_MAX = 1536 * 1024
+export const IMAGE_BYTES_MAX = 1024 * 1024
+export const NOTE_MAX = 1024
+
+// A project, folder, page or artboard name is cached and printed. The longest
+// one in the saved replies is 38 characters. A longer name than this is
+// refused with the reply that carries it. See decision 035.
+export const NAME_MAX = 1024
 
 type PluginTool = (typeof PLUGIN_TOOLS)[number]
 
@@ -208,6 +241,10 @@ class Fail {
   constructor(reason: "paper-down" | "bad-payload" | "bad-image") {
     this.reason = reason
   }
+}
+
+function isName(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= NAME_MAX
 }
 
 const backends = new WeakMap<PaperSource, Backend>()
@@ -555,20 +592,58 @@ async function rpc(
     method,
     params,
   })
+  const signal = AbortSignal.timeout(PAPER_REQUEST_DEADLINE_MS)
   let response: Response
   try {
-    response = await fetch(backend.endpoint, { method: "POST", headers, body })
-  } catch {
+    response = await fetch(backend.endpoint, { method: "POST", headers, body, signal })
+    const sessionId = response.headers.get("mcp-session-id")
+    if (sessionId !== null && sessionId.length > 0) backend.sessionId = sessionId
+    const text = await readCappedBody(response, REPLY_BYTE_CAP)
+    if (response.status !== 200) throw new Fail("paper-down")
+    const envelope = parseSse(text)
+    if (envelope instanceof Fail) throw envelope
+    if (envelope.error !== undefined) throw new Fail("bad-payload")
+    return envelope.result
+  } catch (err) {
+    if (err instanceof Fail) throw err
     throw new Fail("paper-down")
   }
-  if (response.status !== 200) throw new Fail("paper-down")
-  const sessionId = response.headers.get("mcp-session-id")
-  if (sessionId !== null && sessionId.length > 0) backend.sessionId = sessionId
-  const text = await response.text()
-  const envelope = parseSse(text)
-  if (envelope instanceof Fail) throw envelope
-  if (envelope.error !== undefined) throw new Fail("bad-payload")
-  return envelope.result
+}
+
+async function readCappedBody(response: Response, cap: number): Promise<string> {
+  const stream = response.body
+  if (stream === null) return ""
+  const reader = stream.getReader()
+  const parts: Uint8Array[] = []
+  let total = 0
+  let released = false
+  try {
+    for (;;) {
+      const step = await reader.read()
+      if (step.done) break
+      const chunk = step.value
+      if (total + chunk.byteLength > cap) {
+        released = true
+        try {
+          await reader.cancel()
+        } catch {
+          // The socket is already gone. The cap still stands.
+        }
+        throw new Fail("paper-down")
+      }
+      parts.push(chunk)
+      total += chunk.byteLength
+    }
+  } finally {
+    if (!released) {
+      try {
+        reader.releaseLock()
+      } catch {
+        // The deadline already released the reader.
+      }
+    }
+  }
+  return Buffer.concat(parts).toString("utf8")
 }
 
 function parseSse(body: string): { readonly result: unknown; readonly error?: unknown } | Fail {
@@ -605,9 +680,7 @@ function parseToolIndex(raw: unknown): ProjectIndex | Fail {
 }
 
 function parseWireResource(item: unknown): ProjectResource | Fail {
-  if (!isRecord(item) || typeof item.name !== "string" || item.name.length === 0) {
-    return new Fail("bad-payload")
-  }
+  if (!isRecord(item) || !isName(item.name)) return new Fail("bad-payload")
   if (typeof item.id !== "string") return new Fail("bad-payload")
   if (item.type === "folder") {
     if (item.active === true) return new Fail("bad-payload")
@@ -657,6 +730,7 @@ function jpegFromToolResult(raw: unknown): Frame | Fail {
     if (block.type !== "text") return new Fail("bad-payload")
   }
   if (imageCount !== 1) return new Fail("bad-image")
+  if (imageData.length > IMAGE_DATA_MAX) return new Fail("bad-image")
   let note: string | null = null
   for (let i = imageIndex + 1; i < raw.content.length; i++) {
     const block = raw.content[i]
@@ -665,7 +739,9 @@ function jpegFromToolResult(raw: unknown): Frame | Fail {
       break
     }
   }
+  if (note !== null && note.length > NOTE_MAX) return new Fail("bad-image")
   const bytes = Uint8Array.from(Buffer.from(imageData, "base64"))
+  if (bytes.byteLength > IMAGE_BYTES_MAX) return new Fail("bad-image")
   const size = jpegSize(bytes)
   if (size === null) return new Fail("bad-image")
   return { bytes, width: size.width, height: size.height, note }
@@ -768,7 +844,7 @@ function parseStoredIndex(value: unknown): ProjectIndex | null {
 }
 
 function parseStoredResource(item: unknown): ProjectResource | null {
-  if (!isRecord(item) || typeof item.name !== "string" || item.name.length === 0) return null
+  if (!isRecord(item) || !isName(item.name)) return null
   if (typeof item.id !== "string") return null
   if (item.kind === "folder") {
     const id = parseFolderId(item.id)
@@ -833,8 +909,8 @@ async function readArtboardCatalog(
 function isPageCatalog(value: unknown, fileId: FileId): value is PageCatalog {
   if (!isRecord(value) || value.fileId !== fileId || !Array.isArray(value.pages)) return false
   return value.pages.every((item, index) => {
-    if (!isRecord(item) || typeof item.id !== "string" || typeof item.name !== "string") return false
-    if (item.name.length === 0 || parsePageId(item.id) === null) return false
+    if (!isRecord(item) || typeof item.id !== "string" || !isName(item.name)) return false
+    if (parsePageId(item.id) === null) return false
     return item.order === index
   })
 }
@@ -843,8 +919,8 @@ function isArtboardCatalog(value: unknown, fileId: FileId, pageId: PageId): valu
   if (!isRecord(value) || value.fileId !== fileId || value.pageId !== pageId) return false
   if (!Array.isArray(value.artboards)) return false
   return value.artboards.every((item) => {
-    if (!isRecord(item) || typeof item.id !== "string" || typeof item.name !== "string") return false
-    if (item.name.length === 0 || parseNodeId(item.id) === null) return false
+    if (!isRecord(item) || typeof item.id !== "string" || !isName(item.name)) return false
+    if (parseNodeId(item.id) === null) return false
     return item.width === null || (typeof item.width === "number" && Number.isFinite(item.width) && item.width > 0)
   })
 }
@@ -875,10 +951,9 @@ function parsePageCatalog(fileId: FileId, raw: unknown): PageCatalog | Fail {
   const seen = new Set<string>()
   for (const item of pagesRaw) {
     if (!isRecord(item) || item.type === "divider") continue
-    if (item.type !== "page" || typeof item.id !== "string" || typeof item.name !== "string") {
+    if (item.type !== "page" || typeof item.id !== "string" || !isName(item.name)) {
       return new Fail("bad-payload")
     }
-    if (item.name.length === 0) return new Fail("bad-payload")
     const id = parsePageId(item.id)
     if (id === null || seen.has(id)) return new Fail("bad-payload")
     seen.add(id)
@@ -901,10 +976,9 @@ function parseArtboardCatalog(fileId: FileId, pageId: PageId, raw: unknown): Art
   const items = body.artboards
   if (!Array.isArray(items)) return new Fail("bad-payload")
   for (const item of items) {
-    if (!isRecord(item) || typeof item.id !== "string" || typeof item.name !== "string") {
+    if (!isRecord(item) || typeof item.id !== "string" || !isName(item.name)) {
       return new Fail("bad-payload")
     }
-    if (item.name.length === 0) return new Fail("bad-payload")
     const id = parseNodeId(item.id)
     if (id === null || seen.has(id)) return new Fail("bad-payload")
     seen.add(id)
@@ -971,7 +1045,7 @@ async function findCachedArtboard(
       continue
     }
     for (const item of parsed.artboards) {
-      if (!isRecord(item) || item.id !== target.nodeId || typeof item.name !== "string") continue
+      if (!isRecord(item) || item.id !== target.nodeId || !isName(item.name)) continue
       return { name: item.name, page: parsed.pageId }
     }
   }
